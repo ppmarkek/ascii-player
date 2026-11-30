@@ -2,6 +2,7 @@
 
   python ascii_player.py                    built-in 3D Hexcore right in the terminal
   python ascii_player.py --scene bouquet    built-in 3D bouquet
+  python ascii_player.py --scene hole       built-in black hole that bends light
   python ascii_player.py clip.mp4           your own video in the terminal
   python ascii_player.py --export out.mp4   vertical 1080x1920 clip: ASCII + code
   python ascii_player.py clip.mp4 --export out.mp4
@@ -532,7 +533,156 @@ class Hexcore(Scene):
         return np.clip(img + 0.2 * np.asarray(soft, F32), 0, 255).astype(np.uint8)
 
 
-SCENES = {"hexcore": Hexcore, "bouquet": Bouquet}
+FLAME = np.array([(40, 4, 0), (200, 40, 6), (255, 110, 20), (255, 190, 90),
+                  (255, 244, 220), (180, 215, 255)], F32) / 255  # disk colours by heat
+HEAT = (0, 0.3, 0.5, 0.7, 0.9, 1.2)  # where those colours sit on the heat scale
+SPARK = np.array((0.8, 0.9, 1), F32)
+DISK, REACH = (3.0, 13.0), 17.0  # the disk's edges and how far sparks start; hole = 1
+
+
+def paths(far, widest, rays=2048, steps=1024):
+    """Light paths by the hole. For a ray that leaves the camera at an angle to the hole,
+    after every angle swept around it: 1 / distance and how steeply the ray dives."""
+    u = np.full(rays, 1 / far)
+    du = u / np.tan(np.linspace(1e-4, widest, rays))
+    h = 3 * np.pi / (steps - 1)
+    near, dive = np.zeros((2, steps, rays), F32)
+    bend = np.zeros(rays, F32)  # the angle a ray flies away at; 0 if it never does
+    fell, gone = np.zeros((2, rays), bool)
+
+    def pull(u):  # gravity bends light: u'' = 1.5 u^2 - u, where u = 1 / distance
+        return 1.5 * u * u - u
+
+    for i in range(steps):
+        near[i] = np.where(fell, 2, np.where(gone, 0, u))
+        dive[i] = np.where(fell | gone, 0, du / np.maximum(u, 1e-6))
+        a, b = du, pull(u)  # one Runge-Kutta step
+        c, d = du + h / 2 * b, pull(u + h / 2 * a)
+        e, f = du + h / 2 * d, pull(u + h / 2 * c)
+        g, k = du + h * f, pull(u + h * e)
+        u, du = u + h / 6 * (a + 2 * c + 2 * e + g), du + h / 6 * (b + 2 * d + 2 * f + k)
+        bend[~gone & ~fell & (u <= 0)] = (i + 1) * h
+        fell |= ~gone & (u >= 1)  # crossed the horizon
+        gone |= ~fell & (u <= 0)  # left for infinity
+        u, du = np.where(fell, 1, np.where(gone, 0, u)), np.where(fell | gone, 0, du)
+    return near, dive, bend, h
+
+
+class BlackHole(Scene):
+    """A black hole: light bends around it, a hot disk spins and sparks fall in."""
+
+    LOOP = 17.0  # seconds until everything repeats
+    FAR = 40.0  # camera distance; the hole's radius is 1
+    LENS = 2.15  # focal length in frame sizes
+
+    def __init__(self, w, h, seed=5):
+        super().__init__(w, h)
+        rng = np.random.default_rng(seed)
+        y, x = np.mgrid[:h, :w].astype(F32)
+        x, y = (x - w / 2).ravel(), (y - h / 2).ravel()
+        self.off = np.hypot(x, y) + 1e-3  # how far a pixel is from the frame middle
+        self.cos, self.sin = (x / self.off)[:, None], (-y / self.off)[:, None]
+        self.widest = math.atan(self.off.max() / (0.88 * self.LENS * self.size)) * 1.01
+        self.near, self.dive, self.bend, self.step = paths(self.FAR, self.widest)
+
+        # the disk is a map of distance by angle: rings and long streaks of hot matter
+        rows, cols = 256, 1024
+        r = np.linspace(1, REACH, rows, dtype=F32)[:, None]
+        wave = np.fft.rfft2(rng.normal(size=(rows, cols)))
+        ky, kx = np.fft.fftfreq(rows)[:, None], np.fft.rfftfreq(cols)[None]
+        wave *= np.exp(-(ky * 22) ** 2 - (kx * 140) ** 2)  # long along, short across
+        haze = np.fft.irfft2(wave, (rows, cols))
+        haze = np.clip(0.5 + haze / (4 * haze.std()), 0, 1)
+        ring = np.interp(r, np.linspace(1, REACH, 40), rng.uniform(0.35, 1, 40))
+        fade = ease((r - DISK[0] + 0.2) / 0.5) * (1 - ease((r - 9) / (DISK[1] - 9)))
+        self.disk = (fade * (DISK[0] / r) ** 0.9 * ring * (0.25 + 0.75 * haze)).astype(F32)
+        # the closer to the hole, the faster: whole turns per loop for every ring
+        self.spin = np.maximum(np.round(6 * (DISK[0] / r[:, 0]) ** 1.5), 1)
+
+        self.sky = np.zeros((600, 1200, 3), F32)  # stars by latitude and longitude
+        lat, lon = np.arcsin(rng.uniform(-1, 1, 4000)), rng.uniform(0, 1200, 4000)
+        tints = np.array([(1, 1, 1), (0.7, 0.8, 1), (1, 0.85, 0.7)], F32)
+        shine = rng.uniform(0.45, 1, (4000, 1)) ** 2 * tints[rng.integers(0, 3, 4000)]
+        self.sky[((lat / np.pi + 0.5) * 599).astype(int), lon.astype(int)] = shine
+
+        self.sparks = rng.uniform(0, 1, (3, 90))  # phase, starting angle, brightness
+        self.falls = rng.integers(1, 4, 90)  # how many times each one falls in a loop
+
+    def falling(self, t):
+        """Sparks spiral into the hole; painted on the same map as the disk."""
+        rows, cols = self.disk.shape
+        phase, start, shine = self.sparks
+        tail = np.arange(16)[:, None] * 0.002
+        s = (self.falls * t / self.LOOP + phase - tail) % 1  # 0 far away, 1 swallowed
+        r = 1 + (REACH - 1) * (1 - s) ** 0.6
+        col = ((start + 16 / np.sqrt(r) / (2 * np.pi)) * cols).astype(int) % cols
+        row = ((r - 1) / (REACH - 1) * (rows - 1)).astype(int)
+        glow = np.zeros((rows, cols), np.uint8)
+        lit = np.minimum(1, 4 * s) * (0.4 + 0.6 * shine) * (1 - tail / 0.04)
+        glow[row, col] = 255 * lit
+        img = Image.fromarray(glow).filter(ImageFilter.MaxFilter(5))
+        return np.asarray(img.filter(ImageFilter.GaussianBlur(1)), F32) / 255
+
+    def frame(self, t):
+        t %= self.LOOP
+        turn = 2 * math.pi * t / self.LOOP
+        rows, cols = self.disk.shape
+
+        # the camera sways around the hole, bobs over the disk, rolls and breathes
+        a, e = 0.5 * math.sin(turn), 0.21 + 0.11 * math.sin(2 * turn + 1)
+        roll = 0.3 + 0.12 * math.sin(turn + 2)
+        out = np.array((math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)))
+        right = unit(np.cross(-out, (0, 0, 1)))
+        up = np.cross(right, -out)
+        right, up = (math.cos(roll) * right + math.sin(roll) * up,
+                     math.cos(roll) * up - math.sin(roll) * right)
+        side = (self.cos * right + self.sin * up).astype(F32)  # where each ray leans
+        out = out.astype(F32)
+        lens = self.LENS * self.size * (1 + 0.1 * math.sin(turn - 1))
+        ray = np.arctan(self.off / lens) / self.widest * (self.near.shape[1] - 1)
+        ray = ray.astype(int)  # which light path a pixel looks along
+
+        glow = self.falling(t)
+        slip = np.round(self.spin * t / self.LOOP * cols).astype(int)
+        first = (np.arctan2(out[2], -side[:, 2]) % np.pi).astype(F32)
+        rgb, clear = np.zeros((len(ray), 3), F32), np.ones(len(ray), F32)
+        for k in range(3):  # the disk seen straight, over the top and once around the hole
+            swept = first + k * np.pi  # the path meets the disk plane every half turn
+            i = np.minimum((swept / self.step).astype(int), len(self.near) - 2)
+            part = swept / self.step - i
+            u = self.near[i, ray] * (1 - part) + self.near[i + 1, ray] * part
+            r = 1 / np.maximum(u, 1e-6)
+            cos, sin = np.cos(swept)[:, None], np.sin(swept)[:, None]
+            spot, along = cos * out + sin * side, cos * side - sin * out
+            where = np.arctan2(spot[:, 1], spot[:, 0])
+            row = np.clip((r - 1) / (REACH - 1) * (rows - 1), 0, rows - 1).astype(int)
+            col = (where / (2 * np.pi) * cols).astype(int)
+            seen = (r > 1) & (r < REACH)
+
+            # matter flies anticlockwise: the side coming at us is brighter and bluer
+            speed = np.sqrt(0.5 / np.maximum(r - 1, 0.6))
+            toward = np.sin(where) * along[:, 0] - np.cos(where) * along[:, 1]
+            toward /= np.sqrt(1 + self.dive[i, ray] ** 2)
+            boost = np.sqrt((1 - speed ** 2) * (1 - 1 / np.maximum(r, 1.01)))
+            boost /= 1 - speed * toward
+            heat = (DISK[0] / np.maximum(r, DISK[0])) ** 0.6 * boost ** 0.7
+            ink = np.stack([np.interp(heat, HEAT, FLAME[:, c]) for c in range(3)], 1)
+            dense = np.clip(2.2 * self.disk[row, (col - slip[row]) % cols] * seen, 0, 1)
+            rgb += (clear * dense * np.clip(boost, 0.65, 1.5))[:, None] * ink
+            rgb += (clear * glow[row, col % cols] * seen)[:, None] * SPARK
+            clear *= 1 - dense
+
+        swept = self.bend[ray][:, None]  # what is left sees the stars, shifted by the hole
+        far = np.cos(swept) * out + np.sin(swept) * side
+        i = ((np.arcsin(np.clip(far[:, 2], -1, 1)) / np.pi + 0.5) * 599).astype(int)
+        j = (np.arctan2(far[:, 1], far[:, 0]) / (2 * np.pi) * 1200).astype(int) % 1200
+        rgb += (clear * (swept[:, 0] > 0))[:, None] * self.sky[i, j]
+        img = np.clip(rgb.reshape(self.h, self.w, 3) * 255, 0, 255).astype(np.uint8)
+        soft = Image.fromarray(img).filter(ImageFilter.GaussianBlur(self.size / 70))
+        return np.clip(img + 0.35 * np.asarray(soft, F32), 0, 255).astype(np.uint8)
+
+
+SCENES = {"hexcore": Hexcore, "bouquet": Bouquet, "hole": BlackHole}
 
 
 def scene(kind, w, h, fps, seconds=None):
@@ -790,7 +940,7 @@ def main():
     ap = argparse.ArgumentParser(description="Video as coloured ASCII art")
     ap.add_argument("video", nargs="?", help="video file; without it - the built-in scene")
     ap.add_argument("--scene", choices=list(SCENES), default="hexcore",
-                    help="built-in scene: Hexcore or bouquet")
+                    help="built-in scene: Hexcore, bouquet or black hole")
     ap.add_argument("--export", metavar="OUT.mp4", help="write a vertical clip")
     ap.add_argument("--seconds", type=float, help="duration (a scene in a clip - 17)")
     ap.add_argument("--fps", type=int, default=30)

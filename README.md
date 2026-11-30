@@ -15,10 +15,13 @@ plus `| / - \` for edges. Pillow draws the glyphs for the exported clip.
 ## What it does
 
 - Plays any video file in the terminal as 24-bit coloured ASCII.
-- Has two built-in 3D scenes:
+- Has three built-in 3D scenes:
   - **Hexcore**, the default: a polyhedron of rune pyramids with light in the gaps and
     lightning. The camera makes one full turn every 17 seconds.
   - **Bouquet**: flowers grow, bloom and are reborn, and the vase changes shape.
+  - **Black hole**: light paths are traced around the hole, so the far side of the hot
+    disk bends over the top of the shadow. The disk spins, sparks spiral in and the stars
+    behind stretch into arcs.
 - Exports a vertical 1080×1920 clip: the ASCII art on top and, below it, this script's own
   code scrolling by in an editor window.
 
@@ -35,6 +38,7 @@ plus `| / - \` for edges. Pillow draws the glyphs for the exported clip.
 ```bash
 python ascii_player.py                            # the Hexcore in the terminal
 python ascii_player.py --scene bouquet            # the bouquet
+python ascii_player.py --scene hole               # the black hole
 python ascii_player.py clip.mp4                   # your own video in the terminal, looped
 python ascii_player.py --export out.mp4           # a 17-second vertical clip of the scene
 python ascii_player.py clip.mp4 --export out.mp4  # your video as a vertical clip
@@ -45,7 +49,7 @@ a bigger window with a smaller font shows more detail.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--scene hexcore\|bouquet` | `hexcore` | The built-in scene, when no video is given |
+| `--scene hexcore\|bouquet\|hole` | `hexcore` | The built-in scene, when no video is given |
 | `--export OUT.mp4` | | Write a vertical clip instead of playing in the terminal |
 | `--seconds N` | 17 for a scene's clip | Duration |
 | `--fps N` | 30 | Frames per second |
